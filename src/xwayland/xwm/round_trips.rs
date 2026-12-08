@@ -1,23 +1,25 @@
 //! A time limit on the window manager's round trips to its X server.
 //!
-//! The window manager asks its X server on the compositor's thread and
-//! waits for the answers (`start_wm`, the geometry and properties of every
-//! new window, ...). An X server that answers slowly (a client floods it,
-//! holds a server grab, the server is short of memory) makes the
-//! compositor wait. A window manager started with
+//! The window manager waits for its X server's answers on its own threads
+//! (the start's, the event thread's: see `off_loop`), never on the
+//! compositor's, and its writes never wait (`write_queue`). An X server
+//! that answers slowly (a client floods it, holds a server grab, the
+//! server is short of memory) still holds up the window manager's events.
+//! A window manager started with
 //! [`X11Wm::start_wm_with_round_trip_limit`](super::X11Wm::start_wm_with_round_trip_limit)
-//! gives its server `limit` of the compositor's time per second: once the
-//! calls of one second have waited that long together (one slow call, or
-//! many quick ones in a row: a flood answered by a busy server), the
-//! connection is shut down, even in the middle of a call. That call (and
-//! every later one) fails at once, the event thread ends, and the handler
-//! hears [`XwmHandler::disconnected`](super::XwmHandler::disconnected): the
-//! slow server costs its own clients, not the compositor's frames.
+//! gives its server `limit` per second: once the calls of one second have
+//! waited that long together, on whatever thread (one slow call, or many
+//! quick ones in a row: a flood answered by a busy server), the connection
+//! is shut down, even in the middle of a call. That call (and every later
+//! one) fails at once, the event thread ends, and the handler hears
+//! [`XwmHandler::disconnected`](super::XwmHandler::disconnected): the slow
+//! server costs its own clients. Without a limit, a server is waited for
+//! as long as it takes (off the compositor's thread).
 //!
-//! Only calls that can block are timed: sending (the server may not read),
-//! flushing, waiting for a reply or an error, the extension and request
-//! size queries. The event thread's wait for the next event is not: an
-//! idle server sends nothing.
+//! Only calls that can block are timed: waiting for a reply or an error,
+//! the extension and request size queries (sending and flushing too,
+//! though they no longer wait). The event thread's wait for the next event
+//! is not: an idle server sends nothing.
 
 use std::{
     fmt,
@@ -27,6 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::{off_loop::OffLoopState, write_queue::QueuedStream};
 use x11rb::{
     connection::{
         BufWithFds, Connection, DiscardMode, RawEventAndSeqNumber, ReplyOrError, RequestConnection,
@@ -35,16 +38,22 @@ use x11rb::{
     cookie::{Cookie, CookieWithFds, VoidCookie},
     errors::{ConnectionError, ParseError, ReplyOrIdError},
     protocol::{xproto::Setup, Event},
-    rust_connection::{DefaultStream, RustConnection},
+    rust_connection::RustConnection,
     utils::RawFdContainer,
     x11_utils::{ExtensionInformation, TryParse, TryParseFd, X11Error},
 };
 
 /// The window manager's connection: x11rb's, with an optional time limit
 /// on every call that can block.
+///
+/// Its writes never wait for the server ([`QueuedStream`]). What the window
+/// manager needs to know of its server is asked off the compositor's
+/// thread (see `off_loop`); what the compositor's thread looks up later
+/// (atom names, the server's clock) is kept here.
 pub struct XwmConnection {
-    conn: RustConnection,
+    conn: RustConnection<QueuedStream>,
     watch: Option<Arc<Watch>>,
+    pub(super) off_loop: OffLoopState,
 }
 
 impl fmt::Debug for XwmConnection {
@@ -59,19 +68,26 @@ impl XwmConnection {
     /// Connects over `socket` (screen 0, as Xwayland has one), with a
     /// limit of `limit` per call when there is one: the handshake has it
     /// too.
-    pub(super) fn connect(socket: UnixStream, limit: Option<Duration>) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(super) fn connect(
+        socket: UnixStream,
+        limit: Option<Duration>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let watch = match limit {
             Some(limit) => Some(Watch::start(socket.try_clone()?, limit)?),
             None => None,
         };
-        let stream = DefaultStream::from_unix_stream(socket)?.0;
+        let stream = QueuedStream::new(socket)?;
         let handshake = || RustConnection::connect_to_stream(stream, 0);
         let conn = match &watch {
             Some(watch) => watch.timed(handshake),
             None => handshake(),
         };
         match conn {
-            Ok(conn) => Ok(Self { conn, watch }),
+            Ok(conn) => Ok(Self {
+                conn,
+                watch,
+                off_loop: OffLoopState::default(),
+            }),
             Err(e) => {
                 if let Some(watch) = &watch {
                     watch.close();
@@ -79,6 +95,11 @@ impl XwmConnection {
                 Err(e.into())
             }
         }
+    }
+
+    /// What waits to be written to the server, in bytes.
+    pub fn queued(&self) -> usize {
+        self.conn.stream().queued()
     }
 
     /// A call took longer than the limit and the connection was shut down.

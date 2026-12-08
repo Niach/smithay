@@ -139,7 +139,7 @@ use crate::{
         dnd::{DndFocus, DndGrabHandler},
     },
     output::Output,
-    utils::{Client, Logical, Point, Rectangle, Size, x11rb::X11Source},
+    utils::{Client, Logical, Point, Rectangle, Size},
     wayland::{
         selection::SelectionTarget,
         xwayland_shell::{self, XWaylandShellHandler},
@@ -168,9 +168,9 @@ use wayland_server::{DisplayHandle, Resource};
 
 pub use x11rb::protocol::xproto::Window as X11Window;
 use x11rb::{
-    connection::Connection as _,
+    connection::{Connection as _, RequestConnection as _},
     errors::{ReplyError, ReplyOrIdError},
-    properties::{WmHints, WmHintsState},
+    properties::WmHintsState,
     protocol::{
         Event,
         composite::{ConnectionExt as _, Redirect},
@@ -192,7 +192,10 @@ use x11rb::{
 
 mod dnd;
 mod mwm;
+mod off_loop;
 mod round_trips;
+mod write_queue;
+use self::off_loop::Prefetched;
 pub use self::round_trips::XwmConnection;
 pub use self::mwm::*;
 pub mod settings;
@@ -216,6 +219,7 @@ mod atoms {
 
             // private
             _SMITHAY_CLOSE_CONNECTION,
+            _SMITHAY_XWM_INTERN,
 
             // data formats
             UTF8_STRING,
@@ -875,14 +879,15 @@ impl X11Wm {
     }
 
     /// [`start_wm`](Self::start_wm), with a time limit on the calls to the
-    /// X server that wait for it (a reply, a flush, a send the server does
-    /// not read): once the calls of one second have waited `limit`
-    /// together (one slow call or many quick ones), the connection is shut
-    /// down, the call fails, the events still queued are dropped, and the
-    /// handler hears [`XwmHandler::disconnected`] for this window manager.
-    /// For an X server whose clients the compositor does not trust to keep
-    /// it responsive: the compositor's thread waits for it `limit` at most,
-    /// once.
+    /// X server that wait for it (a reply, on whatever thread): once the
+    /// calls of one second have waited `limit` together (one slow call or
+    /// many quick ones), the connection is shut down, the call fails, the
+    /// events still queued are dropped, and the handler hears
+    /// [`XwmHandler::disconnected`] for this window manager. For an X
+    /// server whose clients the compositor does not trust to keep it
+    /// responsive. Its start waits for the server on the calling thread
+    /// (`limit` at most); after that, nothing the window manager does
+    /// waits on the compositor's thread.
     pub fn start_wm_with_round_trip_limit<D>(
         handle: LoopHandle<'static, D>,
         dh: &DisplayHandle,
@@ -918,33 +923,93 @@ impl X11Wm {
         <D as SeatHandler>::TouchFocus: DndFocus<D>,
         D: 'static,
     {
+        let prepared = Prepared::ask(connection, round_trip_limit).map_err(|err| err as Box<dyn std::error::Error>)?;
+        Self::finish_start(handle, dh, client, prepared)
+    }
+
+    /// [`start_wm`](Self::start_wm), without the compositor's thread ever
+    /// waiting for the X server: what the start asks the server is asked
+    /// on a thread of its own, and `done` gets the window manager (or why
+    /// it did not start) on the loop once the server answered. A server
+    /// that never answers never calls `done`.
+    ///
+    /// Once started, no window manager waits for its server on the
+    /// compositor's thread (see [`XwmConnection::unanswered_since`]).
+    pub fn start_wm_off_loop<D, F>(
+        handle: LoopHandle<'static, D>,
+        dh: &DisplayHandle,
+        connection: UnixStream,
+        client: wayland_server::Client,
+        done: F,
+    ) -> Result<(), Box<dyn std::error::Error>>
+    where
+        D: XwmHandler,
+        D: xwayland_shell::XWaylandShellHandler,
+        D: SeatHandler,
+        D: DndGrabHandler,
+        <D as SeatHandler>::PointerFocus: DndFocus<D>,
+        <D as SeatHandler>::TouchFocus: DndFocus<D>,
+        D: 'static,
+        F: FnOnce(&mut D, Result<Self, Box<dyn std::error::Error>>) + 'static,
+    {
+        let (sender, channel) = calloop::channel::channel::<Result<Prepared, StartError>>();
+        std::thread::Builder::new()
+            .name("xwm-start".into())
+            .spawn(move || {
+                let _ = sender.send(Prepared::ask(connection, None));
+            })?;
+        let token = std::rc::Rc::new(std::cell::Cell::new(None::<RegistrationToken>));
+        let mut done = Some(done);
+        let dh = dh.clone();
+        let loop_handle = handle.clone();
+        let ours = token.clone();
+        let inserted = handle.insert_source(channel, move |event, _, data| {
+            let result = match event {
+                calloop::channel::Event::Msg(Ok(prepared)) => {
+                    Self::finish_start(loop_handle.clone(), &dh, client.clone(), prepared)
+                }
+                calloop::channel::Event::Msg(Err(err)) => Err(err as Box<dyn std::error::Error>),
+                calloop::channel::Event::Closed => Err("the X11 window manager's start ended without an answer".into()),
+            };
+            if let Some(done) = done.take() {
+                done(data, result);
+            }
+            if let Some(token) = ours.take() {
+                loop_handle.remove(token);
+            }
+        });
+        token.set(Some(inserted.map_err(|err| err.error)?));
+        Ok(())
+    }
+
+    fn finish_start<D>(
+        handle: LoopHandle<'static, D>,
+        dh: &DisplayHandle,
+        client: wayland_server::Client,
+        prepared: Prepared,
+    ) -> Result<Self, Box<dyn std::error::Error>>
+    where
+        D: XwmHandler,
+        D: xwayland_shell::XWaylandShellHandler,
+        D: SeatHandler,
+        D: DndGrabHandler,
+        <D as SeatHandler>::PointerFocus: DndFocus<D>,
+        <D as SeatHandler>::TouchFocus: DndFocus<D>,
+        D: 'static,
+    {
         let id = XwmId(xwm_id::next());
         let span = debug_span!("xwayland_wm", id = id.0);
         let _guard = span.enter();
 
-        // Create an X11 connection. XWayland only uses screen 0.
-        let conn = XwmConnection::connect(connection, round_trip_limit)?;
-        let atoms = Atoms::new(&conn)?.reply()?;
-        let screen = conn.setup().roots[0].clone();
-        let randr_primary = conn.randr_get_output_primary(screen.root)?.reply()?.output;
-
-        let sync_init = conn
-            .sync_initialize(XSYNC_REQUIRED_MAJOR_VERSION, XSYNC_REQUIRED_MINOR_VERSION)?
-            .reply_unchecked();
-        let sync_supported = sync_init.ok().flatten().is_some();
-        let servertime_counter = if sync_supported {
-            conn.sync_list_system_counters()?
-                .reply_unchecked()?
-                .and_then(|reply| {
-                    reply
-                        .counters
-                        .into_iter()
-                        .find(|counter| counter.name == b"SERVERTIME" && counter.counter != x11rb::NONE)
-                })
-                .map(|counter| counter.counter)
-        } else {
-            None
-        };
+        let Prepared {
+            conn,
+            atoms,
+            screen,
+            randr_primary,
+            servertime_counter,
+            sync_supported,
+            xfixes: _xfixes_data,
+        } = prepared;
 
         {
             let font = FontWrapper::open_font(&conn, "cursor".as_bytes())?;
@@ -1097,22 +1162,20 @@ impl X11Wm {
         let xsettings = XSettings::new(&conn, screen.root_depth, screen.root, &atoms)?;
         conn.flush()?;
 
-        let source = X11Source::new(Arc::clone(&conn), win, atoms._SMITHAY_CLOSE_CONNECTION);
+        conn.set_wake(win, atoms._SMITHAY_XWM_INTERN);
+        let (sender, source) = calloop::channel::channel();
+        {
+            let conn = Arc::clone(&conn);
+            std::thread::Builder::new()
+                .name("xwm-events".into())
+                .spawn(move || off_loop::run_event_thread(conn, atoms, sender))?;
+        }
 
         let client_data = client.get_data::<XWaylandClientData>().unwrap();
         let client_scale = client_data.compositor_state.clone_client_scale();
 
         // We need this for the commit hook.
         client_data.user_data().insert_if_missing(|| id);
-
-        let _xfixes_data = conn
-            .query_extension(x11rb::protocol::xfixes::X11_EXTENSION_NAME.as_bytes())?
-            .reply_unchecked()?
-            .ok_or(ConnectionError::UnsupportedExtension)?;
-        if !_xfixes_data.present {
-            return Err(ConnectionError::UnsupportedExtension.into());
-        }
-        conn.xfixes_query_version(1, 0)?.reply_unchecked()?; // we just need version 1 for clipboard monitoring
 
         let clipboard = XWmSelection::new(&conn, &screen, &atoms, atoms.CLIPBOARD)?;
         let primary = XWmSelection::new(&conn, &screen, &atoms, atoms.PRIMARY)?;
@@ -1161,12 +1224,12 @@ impl X11Wm {
         let event_handle = handle.downgrade();
         let dh = dh.clone();
         handle.insert_source(source, move |event, _, data| match event {
-            calloop::channel::Event::Msg(event) => {
+            calloop::channel::Event::Msg((event, prefetched)) => {
                 if cut.upgrade().is_some_and(|conn| conn.timed_out()) {
                     return;
                 }
                 if let Some(event_handle) = event_handle.upgrade() {
-                    if let Err(err) = handle_event(&event_handle, &dh, data, id, event) {
+                    if let Err(err) = handle_event(&event_handle, &dh, data, id, event, prefetched) {
                         warn!(id = id.0, err = ?err, "Failed to handle X11 event");
                     }
                 }
@@ -1181,6 +1244,21 @@ impl X11Wm {
     /// Id of this X11 WM
     pub fn id(&self) -> XwmId {
         self.id
+    }
+
+    /// Since when the X server keeps this window manager waiting for an
+    /// answer: `None` while it answers. Only the window manager's event
+    /// thread waits for it (and the events after the one it waits for);
+    /// the compositor's thread never does.
+    pub fn unanswered_since(&self) -> Option<std::time::Instant> {
+        self.conn.unanswered_since()
+    }
+
+    /// What the window manager sent that the X server has not read yet, in
+    /// bytes (it waits in the window manager's queue, never on the
+    /// compositor's thread).
+    pub fn unread_bytes(&self) -> usize {
+        self.conn.queued()
     }
 
     /// A call to the X server outlasted the limit of
@@ -1355,6 +1433,9 @@ impl X11Wm {
     /// `pixels` is expected to be in `rgba`-format with each channel encoded as an u8.
     ///
     /// This function will panic, if `pixels` is not at least `size.w * size.h * 4` long.
+    ///
+    /// Asks the server for its picture formats and waits for the answer on
+    /// the calling thread.
     pub fn set_cursor(
         &mut self,
         pixels: &[u8],
@@ -1421,6 +1502,10 @@ impl X11Wm {
         };
 
         if let Some(mime_types) = mime_types {
+            // Interned before the X clients hear of the selection: an X
+            // client's TARGETS finds the atoms without the compositor
+            // asking for them.
+            self.conn.intern_later(mime_types.iter().cloned());
             selection.mime_types = mime_types;
             self.conn
                 .set_selection_owner(*selection.window, selection.atom, x11rb::CURRENT_TIME)?;
@@ -1524,6 +1609,9 @@ impl X11Wm {
     }
 
     /// Gets the current primary output as advertised by xrandr
+    ///
+    /// Asks the server and waits for its answer on the calling thread: the
+    /// window manager itself never calls it.
     pub fn get_randr_primary_output(&self) -> Result<Option<String>, ReplyError> {
         let current_primary = self
             .conn
@@ -1550,6 +1638,8 @@ impl X11Wm {
     }
 
     /// Updates the primary output as advertised by xrandr
+    ///
+    /// Asks the server and waits for its answers on the calling thread.
     pub fn set_randr_primary_output(&mut self, output: Option<&Output>) -> Result<(), PrimaryOutputError> {
         let current_primary = self
             .conn
@@ -1627,12 +1717,124 @@ impl X11Wm {
             Ok(*colormap)
         } else {
             let colormap = self.conn.generate_id()?;
+            // Unchecked: an error reaches the event thread as an event.
             self.conn
-                .create_colormap(ColormapAlloc::NONE, colormap, self.screen.root, visual)?
-                .check()?;
+                .create_colormap(ColormapAlloc::NONE, colormap, self.screen.root, visual)?;
             self.colormaps.borrow_mut().insert(visual, colormap);
             Ok(colormap)
         }
+    }
+}
+
+/// Why a window manager's start failed, as its start thread tells it.
+type StartError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Mime types most transfers offer, interned at the start: what the
+/// compositor's thread turns into atoms without asking.
+const COMMON_MIME_TYPES: &[&str] = &[
+    "text/plain",
+    "text/plain;charset=utf-8",
+    "text/uri-list",
+    "text/html",
+    "text/x-moz-url",
+    "image/png",
+    "STRING",
+    "UTF8_STRING",
+    "TEXT",
+    "application/x-kde-cutselection",
+    "x-special/gnome-copied-files",
+];
+
+/// What the start asks its X server before the window manager exists.
+struct Prepared {
+    conn: XwmConnection,
+    atoms: Atoms,
+    screen: Screen,
+    randr_primary: u32,
+    servertime_counter: Option<Counter>,
+    sync_supported: bool,
+    xfixes: QueryExtensionReply,
+}
+
+impl Prepared {
+    /// Connects and asks; waits for the server (on the thread it runs on).
+    fn ask(connection: UnixStream, round_trip_limit: Option<std::time::Duration>) -> Result<Self, StartError> {
+        // Create an X11 connection. XWayland only uses screen 0.
+        let conn = XwmConnection::connect(connection, round_trip_limit)?;
+        let atoms = Atoms::new(&conn)?.reply()?;
+        let screen = conn.setup().roots[0].clone();
+        let randr_primary = conn.randr_get_output_primary(screen.root)?.reply()?.output;
+
+        let sync_init = conn
+            .sync_initialize(XSYNC_REQUIRED_MAJOR_VERSION, XSYNC_REQUIRED_MINOR_VERSION)?
+            .reply_unchecked();
+        let sync_supported = sync_init.ok().flatten().is_some();
+        let servertime_counter = if sync_supported {
+            conn.sync_list_system_counters()?
+                .reply_unchecked()?
+                .and_then(|reply| {
+                    reply
+                        .counters
+                        .into_iter()
+                        .find(|counter| counter.name == b"SERVERTIME" && counter.counter != x11rb::NONE)
+                })
+                .map(|counter| counter.counter)
+        } else {
+            None
+        };
+        // The server's clock, once: a sync request's timeout is set on it
+        // later without asking.
+        if let Some(counter) = servertime_counter {
+            let asked = std::time::Instant::now();
+            if let Some(reply) = conn.sync_query_counter(counter)?.reply_unchecked()? {
+                let now = surface::xsync_value(reply.counter_value) as u64;
+                // The answer is from somewhere within the round trip.
+                conn.set_server_clock(asked + asked.elapsed() / 2, now);
+            }
+        }
+
+        let xfixes = conn
+            .query_extension(x11rb::protocol::xfixes::X11_EXTENSION_NAME.as_bytes())?
+            .reply_unchecked()?
+            .ok_or(ConnectionError::UnsupportedExtension)?;
+        if !xfixes.present {
+            return Err(ConnectionError::UnsupportedExtension.into());
+        }
+        conn.xfixes_query_version(1, 0)?.reply_unchecked()?; // we just need version 1 for clipboard monitoring
+
+        // What x11rb would otherwise ask on the first use, on the
+        // compositor's thread: the extensions' opcodes and the request
+        // size limit.
+        for extension in [
+            x11rb::protocol::composite::X11_EXTENSION_NAME,
+            x11rb::protocol::randr::X11_EXTENSION_NAME,
+            x11rb::protocol::render::X11_EXTENSION_NAME,
+            x11rb::protocol::sync::X11_EXTENSION_NAME,
+            x11rb::protocol::res::X11_EXTENSION_NAME,
+        ] {
+            conn.prefetch_extension_information(extension)?;
+        }
+        for extension in [
+            x11rb::protocol::composite::X11_EXTENSION_NAME,
+            x11rb::protocol::randr::X11_EXTENSION_NAME,
+            x11rb::protocol::render::X11_EXTENSION_NAME,
+            x11rb::protocol::sync::X11_EXTENSION_NAME,
+            x11rb::protocol::res::X11_EXTENSION_NAME,
+        ] {
+            conn.extension_information(extension)?;
+        }
+        conn.maximum_request_bytes();
+        conn.intern_now(COMMON_MIME_TYPES.iter().copied());
+
+        Ok(Self {
+            conn,
+            atoms,
+            screen,
+            randr_primary,
+            servertime_counter,
+            sync_supported,
+            xfixes,
+        })
     }
 }
 
@@ -1642,6 +1844,7 @@ fn handle_event<D>(
     state: &mut D,
     xwm_id: XwmId,
     event: Event,
+    prefetched: Prefetched,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     D: XwmHandler,
@@ -1693,23 +1896,24 @@ where
                 return Ok(());
             }
 
-            let attrs = conn.get_window_attributes(n.window)?.reply()?;
+            // Read on the event thread, which also selected the window's
+            // property and focus changes before reading its properties.
+            let Prefetched::Create(read) = prefetched else {
+                return Ok(());
+            };
+            let attrs = read.attributes?;
             if attrs.class != WindowClass::INPUT_OUTPUT {
                 return Ok(());
             }
-
-            xwm.conn.change_window_attributes(
-                n.window,
-                &ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE),
-            )?;
-            xwm.conn.flush()?;
 
             if xwm.windows.iter().any(|s| s.mapped_window_id() == Some(n.window)) {
                 return Ok(());
             }
 
-            let geo = conn.get_geometry(n.window)?.reply()?;
+            let (Some(geo), Some(props)) = (read.geometry, read.props) else {
+                return Ok(());
+            };
+            let geo = geo?;
             let geometry = Rectangle::<i32, Client>::new(
                 (geo.x as i32, geo.y as i32).into(),
                 (geo.width as i32, geo.height as i32).into(),
@@ -1728,7 +1932,7 @@ where
                 geometry,
                 xwm.dnd.xdnd_active.clone(),
             );
-            surface.update_properties()?;
+            surface.update_properties(props)?;
             xwm.windows.push(surface.clone());
 
             drop(_guard);
@@ -1741,11 +1945,12 @@ where
         Event::MapRequest(r) => {
             if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == r.window).cloned() {
                 if surface.state.lock().unwrap().mapped_onto.is_none() {
+                    let Prefetched::Map(read) = prefetched else {
+                        return Ok(());
+                    };
                     // we reparent windows, because a lot of stuff expects, that we do
-                    let geo_cookie = conn.get_geometry(r.window)?;
-                    let attrs_cookie = conn.get_window_attributes(r.window)?;
-                    let geo = geo_cookie.reply()?;
-                    let attrs = attrs_cookie.reply()?;
+                    let geo = read.geometry?;
+                    let attrs = read.attributes?;
                     let colormap = xwm.colormap_for_visual(attrs.visual)?;
 
                     let win = r.window;
@@ -1804,10 +2009,7 @@ where
                     // Read initial _NET_WM_STATE set by the client before mapping.
                     // Per EWMH spec, clients may set _NET_WM_STATE prior to mapping
                     // and the window manager must respect it.
-                    if let Ok(reply) = conn
-                        .get_property(false, win, xwm.atoms._NET_WM_STATE, AtomEnum::ATOM, 0, 1024)?
-                        .reply()
-                    {
+                    if let Ok(reply) = read.net_state {
                         if let Some(states) = reply.value32() {
                             let mut state_lock = surface.state.lock().unwrap();
                             for atom in states {
@@ -1816,7 +2018,7 @@ where
                         }
                     }
 
-                    if let Ok(Some(hints)) = WmHints::get(&*conn, win)?.reply_unchecked() {
+                    if let Ok(Some(hints)) = read.hints {
                         let mut state = surface.state.lock().unwrap();
                         if matches!(hints.initial_state, Some(WmHintsState::Iconic)) {
                             state.net_state.insert(xwm.atoms._NET_WM_STATE_HIDDEN);
@@ -2081,17 +2283,11 @@ where
 
             match n.target {
                 x if x == xwm.atoms.TARGETS => {
-                    if let Some(prop) = conn
-                        .get_property(
-                            true,
-                            *selection.window,
-                            xwm.atoms._WL_SELECTION,
-                            AtomEnum::ANY,
-                            0,
-                            4096,
-                        )?
-                        .reply_unchecked()?
-                    {
+                    // Read (and deleted) on the event thread, its atoms named.
+                    let Prefetched::Selection(prop) = prefetched else {
+                        return Ok(());
+                    };
+                    if let Some(prop) = prop? {
                         if prop.type_ == AtomEnum::ATOM.into() {
                             if let Some(values) = prop.value32() {
                                 let mime_types = values
@@ -2181,17 +2377,10 @@ where
                         selection.incoming.get_mut(&incoming_window).unwrap()
                     };
 
-                    if let Some(prop) = conn
-                        .get_property(
-                            true,
-                            *transfer.window,
-                            xwm.atoms._WL_SELECTION,
-                            AtomEnum::ANY,
-                            0,
-                            0x1fffffff,
-                        )?
-                        .reply_unchecked()?
-                    {
+                    let Prefetched::Selection(prop) = prefetched else {
+                        return Ok(());
+                    };
+                    if let Some(prop) = prop? {
                         let type_ = prop.type_;
                         if type_ == xwm.atoms.INCR {
                             transfer.incr = true;
@@ -2418,6 +2607,13 @@ where
             }
         }
         Event::PropertyNotify(n) => {
+            // A window's property, or an incremental transfer's chunk: read
+            // on the event thread.
+            let (chunk, mut props) = match prefetched {
+                Prefetched::Selection(chunk) => (Some(chunk), None),
+                Prefetched::Property(props) => (None, Some(props)),
+                _ => (None, None),
+            };
             if n.state == Property::NEW_VALUE && n.atom == xwm.atoms._WL_SELECTION {
                 if let Some(selection) = if xwm.clipboard.incoming.contains_key(&n.window) {
                     Some(&mut xwm.clipboard)
@@ -2429,18 +2625,8 @@ where
                     None
                 } {
                     let transfer = selection.incoming.get_mut(&n.window).unwrap();
-                    if transfer.incr {
-                        if let Some(prop) = conn
-                            .get_property(
-                                true,
-                                *transfer.window,
-                                xwm.atoms._WL_SELECTION,
-                                AtomEnum::ANY,
-                                0,
-                                0x1fffffff,
-                            )?
-                            .reply_unchecked()?
-                        {
+                    if let (true, Some(chunk)) = (transfer.incr, chunk) {
+                        if let Some(prop) = chunk? {
                             if prop.value_len == 0 {
                                 debug!(?transfer, "Incr Transfer complete!");
                                 if transfer.source_data.is_empty() {
@@ -2461,7 +2647,9 @@ where
                 }
             } else if n.atom == xwm.atoms._NET_WM_SYNC_REQUEST_COUNTER {
                 if let Some(surface) = xwm.windows.iter().find(|w| w.window_id() == n.window).cloned() {
-                    surface.init_net_wm_sync_request()?;
+                    if let Some(read) = props.as_mut().and_then(|props| props.sync_counter.take()) {
+                        surface.init_net_wm_sync_request(read)?;
+                    }
                 }
             }
 
@@ -2516,7 +2704,7 @@ where
             }
 
             if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == n.window).cloned() {
-                if let Some(property) = surface.update_property(n.atom)? {
+                if let Some(property) = surface.update_property(n.atom, props.unwrap_or_default())? {
                     drop(_guard);
                     state.property_notify(xwm_id, surface, property);
                 }
@@ -2549,13 +2737,11 @@ where
             }
         }
         Event::ClientMessage(msg) => {
-            if let Some(reply) = conn.get_atom_name(msg.type_)?.reply_unchecked()? {
-                trace!(
-                    event = std::str::from_utf8(&reply.name).unwrap(),
-                    message = ?msg,
-                    "got X11 client event message",
-                );
-            }
+            trace!(
+                event = %conn.atom_label(msg.type_),
+                message = ?msg,
+                "got X11 client event message",
+            );
             match msg.type_ {
                 x if x == xwm.atoms.WL_SURFACE_ID => {
                     let wid = msg.data.as_data32()[0];
@@ -2646,12 +2832,8 @@ where
                             2 => "TOGGLE",
                             _ => "Unknown",
                         },
-                        conn.get_atom_name(data[1])?
-                            .reply_unchecked()?
-                            .map(|reply| String::from_utf8(reply.name)),
-                        conn.get_atom_name(data[2])?
-                            .reply_unchecked()?
-                            .map(|reply| String::from_utf8(reply.name)),
+                        conn.atom_label(data[1]),
+                        conn.atom_label(data[2]),
                     );
                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
                         drop(_guard);
@@ -2859,10 +3041,7 @@ where
                         _ => {
                             debug!(
                                 "Unhandled WM_PROTOCOLS client msg of type {:?}",
-                                String::from_utf8(
-                                    conn.get_atom_name(data[0])?.reply_unchecked()?.unwrap().name
-                                )
-                                .ok()
+                                conn.atom_label(data[0])
                             )
                         }
                     }
@@ -2891,7 +3070,11 @@ where
                 }
                 // Dnd events incoming
                 x if x == xwm.atoms.XdndEnter => {
-                    xwm.dnd.handle_enter(msg.data)?;
+                    let types = match prefetched {
+                        Prefetched::DndTypes(types) => Some(types),
+                        _ => None,
+                    };
+                    xwm.dnd.handle_enter(msg.data, types)?;
                 }
                 x if x == xwm.atoms.XdndPosition => {
                     xwm.dnd.handle_position(msg.data)?;
@@ -2903,23 +3086,15 @@ where
                     xwm.dnd.handle_drop(msg.data)?;
                 }
                 x => {
-                    debug!(
-                        "Unhandled client msg of type {:?}",
-                        String::from_utf8(conn.get_atom_name(x)?.reply_unchecked()?.unwrap().name).ok()
-                    )
+                    debug!("Unhandled client msg of type {:?}", conn.atom_label(x))
                 }
             }
         }
         Event::RandrNotify(n) => {
-            if n.sub_code == Notify::OUTPUT_CHANGE {
-                let current_primary = xwm
-                    .conn
-                    .randr_get_output_primary(xwm.screen.root)?
-                    .reply()?
-                    .output;
+            if let (Notify::OUTPUT_CHANGE, Prefetched::Randr(primary)) = (n.sub_code, prefetched) {
+                let (current_primary, primary_name) = primary?;
                 if current_primary != xwm.randr_primary {
                     xwm.randr_primary = current_primary;
-                    let primary_name = xwm.get_randr_primary_output().unwrap();
                     drop(_guard);
 
                     state.randr_primary_output_change(xwm_id, primary_name);
@@ -2997,30 +3172,40 @@ fn send_configure_notify(
 
 fn mime_from_atom(
     atom: u32,
-    conn: &impl ConnectionExt,
+    conn: &XwmConnection,
     atoms: &Atoms,
 ) -> Result<Option<String>, ConnectionError> {
     Ok(match atom {
         x if x == atoms.TEXT => Some("text/plain".to_string()),
         x if x == atoms.UTF8_STRING => Some("text/plain;charset=utf-8".to_string()),
-        x => conn
-            .get_atom_name(x)?
-            .reply_unchecked()?
-            .and_then(|reply| String::from_utf8(reply.name).ok()),
+        // Named on the event thread when the atom came with an event.
+        x => {
+            let name = conn.cached_atom_name(x);
+            if name.is_none() {
+                debug!(atom = x, "No name known for an atom");
+            }
+            name
+        }
     })
 }
 
 fn atom_from_mime(
     mime: &(impl AsRef<str> + ?Sized),
-    conn: &impl ConnectionExt,
+    conn: &XwmConnection,
     atoms: &Atoms,
 ) -> Result<Option<u32>, ConnectionError> {
     Ok(match mime.as_ref() {
         "text/plain" => Some(atoms.TEXT),
         "text/plain;charset=utf-8" => Some(atoms.UTF8_STRING),
-        mime => conn
-            .intern_atom(false, mime.as_bytes())?
-            .reply_unchecked()?
-            .map(|reply| reply.atom),
+        // Interned at the start, with a selection or on the event
+        // thread; one interned only now is there next time.
+        mime => {
+            let atom = conn.cached_atom(mime);
+            if atom.is_none() {
+                debug!(mime, "Mime type not interned yet: interning it for next time");
+                conn.intern_later([mime.to_owned()]);
+            }
+            atom
+        }
     })
 }

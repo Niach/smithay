@@ -21,12 +21,12 @@ use super::XwmConnection;
 use x11rb::{
     CURRENT_TIME,
     connection::Connection as _,
-    errors::{ConnectionError, ReplyOrIdError},
+    errors::{ReplyError, ReplyOrIdError},
     protocol::{
         xfixes::SelectionNotifyEvent,
         xproto::{
             Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConfigureWindowAux, ConnectionExt,
-            CreateWindowAux, EventMask, PropMode, Screen, StackMode, Window as X11Window, WindowClass,
+            CreateWindowAux, GetPropertyReply, EventMask, PropMode, Screen, StackMode, Window as X11Window, WindowClass,
         },
     },
     wrapper::ConnectionExt as _,
@@ -405,7 +405,13 @@ impl XWmDnd {
         }
     }
 
-    pub fn handle_enter(&mut self, enter_msg: ClientMessageData) -> Result<(), ReplyOrIdError> {
+    /// `types`: the source's `XdndTypeList`, read on the event thread when
+    /// the message says it has more types than it holds.
+    pub fn handle_enter(
+        &mut self,
+        enter_msg: ClientMessageData,
+        types: Option<Result<GetPropertyReply, ReplyError>>,
+    ) -> Result<(), ReplyOrIdError> {
         if let Some(drag) = self.active_drag.as_mut() {
             let mut drag_state = drag.state.lock().unwrap();
             let data = enter_msg.as_data32();
@@ -419,7 +425,6 @@ impl XWmDnd {
                 return Ok(());
             }
             drag_state.source = Some(data[0]);
-            let source = data[0];
 
             let version = data[1] >> 24;
             if version > DND_VERSION {
@@ -435,18 +440,10 @@ impl XWmDnd {
                     })
                     .collect::<Result<Vec<_>, _>>()?
             } else {
-                let reply = self
-                    .selection
-                    .conn
-                    .get_property(
-                        false,
-                        source,
-                        self.selection.atoms.XdndTypeList,
-                        AtomEnum::ANY,
-                        0,
-                        0x1fffffff,
-                    )?
-                    .reply()?;
+                let Some(types) = types else {
+                    return Ok(());
+                };
+                let reply = types?;
                 let Some(values) = reply.value32() else {
                     return Ok(());
                 };
@@ -902,32 +899,6 @@ pub struct XwmOfferData<S: Source> {
     source: Arc<S>,
 }
 
-fn get_proxy_window(
-    window: X11Window,
-    conn: &impl ConnectionExt,
-    atoms: &Atoms,
-) -> Result<Option<X11Window>, ConnectionError> {
-    if let Some(prop) = conn
-        .get_property(false, window, atoms.XdndProxy, AtomEnum::WINDOW, 0, 1)?
-        .reply_unchecked()?
-    {
-        if let Some(proxy) = prop.value32().and_then(|mut val| val.next()) {
-            if let Some(prop) = conn
-                .get_property(false, proxy, atoms.XdndProxy, AtomEnum::WINDOW, 0, 1)?
-                .reply_unchecked()?
-            {
-                if let Some(verify) = prop.value32().and_then(|mut val| val.next()) {
-                    if proxy == verify {
-                        return Ok(Some(proxy));
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(None)
-}
-
 impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
     type OfferData<S>
         = XwmOfferData<S>
@@ -971,19 +942,10 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                     .ok()?;
             }
 
-            let proxy = get_proxy_window(self.window_id(), &xwm.conn, &self.atoms).ok()?;
-            let proxy_or_window = proxy.unwrap_or(self.window_id());
-
-            let prop = xwm
-                .conn
-                .get_property(false, proxy_or_window, self.atoms.XdndAware, AtomEnum::ANY, 0, 1)
-                .ok()?
-                .reply()
-                .ok()?;
-            if prop.type_ != AtomEnum::ATOM.into() {
-                return None;
-            }
-            let client_ver = prop.value32()?.next()?;
+            // XdndProxy and XdndAware, read on the event thread whenever
+            // they change.
+            let (proxy_or_window, client_ver) = self.xdnd_target()?;
+            let proxy = (proxy_or_window != self.window_id()).then_some(proxy_or_window);
             if client_ver < MIN_DND_VERSION {
                 return None;
             }
